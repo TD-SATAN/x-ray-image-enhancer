@@ -1,0 +1,246 @@
+# ------------------------------
+# Full PSNR-focused enhancer (Colab-ready)
+# ------------------------------
+!pip install opencv-python pillow pydicom scikit-image matplotlib ipywidgets --quiet
+
+import os, cv2, io
+import numpy as np
+from PIL import Image
+import pydicom
+import matplotlib.pyplot as plt
+from google.colab import files
+import ipywidgets as widgets
+from skimage.metrics import peak_signal_noise_ratio as sk_psnr
+from skimage.metrics import structural_similarity as sk_ssim
+from skimage.measure import shannon_entropy
+
+# Print OpenCV version for debugging
+print("OpenCV version:", cv2.__version__)
+
+# --------------------------
+# Helper: read image (DICOM or PNG/JPG)
+# --------------------------
+def read_image(path):
+    """Read image from path (DICOM or regular image) and return uint8 RGB numpy."""
+    p = str(path)
+    if p.lower().endswith(".dcm"):
+        ds = pydicom.dcmread(p)
+        arr = ds.pixel_array.astype(np.float32)
+        arr = arr * float(ds.get("RescaleSlope", 1.0)) + float(ds.get("RescaleIntercept", 0.0))
+        lo, hi = np.percentile(arr, (1, 99))
+        img = np.clip((arr - lo) / (hi - lo + 1e-9), 0, 1)
+        out = (img * 255).astype(np.uint8)
+        if out.ndim == 2:
+            out = cv2.cvtColor(out, cv2.COLOR_GRAY2RGB)
+        return out
+    else:
+        bgr = cv2.imread(p)
+        if bgr is None:
+            raise ValueError(f"Could not read {p}")
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+# --------------------------
+# Enhancement primitives
+# --------------------------
+def clahe_on_luminance(img_rgb, clip=1.5, tile=(8,8)):
+    lab = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB)
+    l,a,b = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=tile)
+    l2 = clahe.apply(l)
+    lab2 = cv2.merge((l2,a,b))
+    return cv2.cvtColor(lab2, cv2.COLOR_LAB2RGB)
+
+def gamma_correction(img, gamma=1.0):
+    if abs(gamma - 1.0) < 1e-9:
+        return img
+    inv = 1.0 / float(gamma)
+    lut = np.array([((i / 255.0) ** inv) * 255 for i in range(256)]).astype("uint8")
+    chans = [cv2.LUT(img[:,:,c], lut) for c in range(3)]
+    return cv2.merge(chans)
+
+def unsharp(img_rgb, radius=1.0, amount=0.3):
+    blurred = cv2.GaussianBlur(img_rgb, (0,0), radius)
+    res = cv2.addWeighted(img_rgb, 1.0 + amount, blurred, -amount, 0)
+    return np.clip(res, 0, 255).astype(np.uint8)
+
+def denoise_nl_means(img_rgb, h=5, templateWindowSize=7, searchWindowSize=21):
+    return cv2.fastNlMeansDenoisingColored(img_rgb, None, h, h, templateWindowSize, searchWindowSize)
+
+# --------------------------
+# PSNR-focused pipeline (gentle)
+# --------------------------
+def run_pipeline_psnr(img_orig, clahe_clip=1.3, gamma=1.0, sharp_amt=0.25, sharp_rad=1.0, denoise_h=5):
+    """
+    Gentle enhancement steps designed to preserve PSNR:
+    - CLAHE on luminance (small clip)
+    - Gamma correction (near 1.0)
+    - Mild unsharp mask
+    - NL-means denoising
+    """
+    out = clahe_on_luminance(img_orig, clip=clahe_clip, tile=(8,8))
+    out = gamma_correction(out, gamma=gamma)
+    out = unsharp(out, radius=sharp_rad, amount=sharp_amt)
+    out = denoise_nl_means(out, h=denoise_h)
+    return out
+
+# --------------------------
+# Blend search: maximize PSNR subject to min SSIM
+# --------------------------
+def blend_max_psnr(orig, enhanced, min_ssim=0.90, alphas=None):
+    """
+    For a set of alphas returns blended image with maximal PSNR while SSIM >= min_ssim.
+    If none meets min_ssim, returns the alpha that yields max PSNR (fallback).
+    """
+    if alphas is None:
+        alphas = np.linspace(0.0, 1.0, 21)  # 0..1 step 0.05
+    gray_orig = cv2.cvtColor(orig, cv2.COLOR_RGB2GRAY)
+    best = {"psnr": -1.0, "ssim": -1.0, "alpha": 0.0, "img": orig}
+    fallback = {"psnr": -1.0, "ssim": -1.0, "alpha": 0.0, "img": orig}
+    for a in alphas:
+        blended = np.clip((1.0 - a) * orig.astype(np.float32) + a * enhanced.astype(np.float32), 0, 255).astype(np.uint8)
+        gray_b = cv2.cvtColor(blended, cv2.COLOR_RGB2GRAY)
+        p = sk_psnr(gray_orig, gray_b, data_range=255)
+        s = sk_ssim(gray_orig, gray_b, data_range=255)
+        # track fallback (max PSNR regardless of SSIM)
+        if p > fallback["psnr"]:
+            fallback.update({"psnr": p, "ssim": s, "alpha": a, "img": blended})
+        # prefer alpha with SSIM >= min_ssim and highest PSNR
+        if s >= min_ssim:
+            if p > best["psnr"]:
+                best.update({"psnr": p, "ssim": s, "alpha": a, "img": blended})
+    if best["psnr"] >= 0:
+        return best["img"], best["alpha"], {"PSNR": best["psnr"], "SSIM": best["ssim"]}
+    else:
+        return fallback["img"], fallback["alpha"], {"PSNR": fallback["psnr"], "SSIM": fallback["ssim"]}
+
+# --------------------------
+# Metric helper
+# --------------------------
+def compute_metrics(orig_rgb, enhanced_rgb):
+    gray_o = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2GRAY)
+    gray_e = cv2.cvtColor(enhanced_rgb, cv2.COLOR_RGB2GRAY)
+    return {
+        "PSNR": sk_psnr(gray_o, gray_e, data_range=255),
+        "SSIM": sk_ssim(gray_o, gray_e, data_range=255),
+        "Entropy_orig": shannon_entropy(gray_o),
+        "Entropy_enh": shannon_entropy(gray_e)
+    }
+
+# --------------------------
+# Upload one image (Colab files.upload)
+# --------------------------
+print("👉 Upload one renal X-ray / DICOM image (choose file dialog).")
+uploaded = files.upload()
+if len(uploaded.keys()) == 0:
+    raise SystemExit("No file uploaded.")
+img_path = list(uploaded.keys())[0]
+img = read_image(img_path)  # uint8 RGB
+if img.ndim == 2:
+    img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+
+# Store latest enhanced image for saving
+last_enhanced = None
+
+# --------------------------
+# Widgets: sliders & controls
+# --------------------------
+gamma_slider = widgets.FloatSlider(value=1.0, min=0.85, max=1.15, step=0.01, description="Gamma")
+clahe_clip_slider = widgets.FloatSlider(value=1.3, min=1.0, max=1.8, step=0.05, description="CLAHE")
+# clahe_grid kept for compatibility (unused by run_pipeline_psnr)
+clahe_grid_slider = widgets.IntSlider(value=8, min=4, max=16, step=2, description="CLAHE Grid")
+sharp_amount_slider = widgets.FloatSlider(value=0.25, min=0.0, max=0.5, step=0.05, description="Sharp Amt")
+sharp_radius_slider = widgets.FloatSlider(value=1.0, min=0.5, max=2.0, step=0.25, description="Sharp Rad")
+denoise_h_slider = widgets.IntSlider(value=5, min=3, max=12, step=1, description="Denoise h")
+min_ssim_slider = widgets.FloatSlider(value=0.90, min=0.80, max=0.99, step=0.01, description="Min SSIM")
+auto_blend_checkbox = widgets.Checkbox(value=True, description="Auto-blend (maximize PSNR)")
+save_button = widgets.Button(description="💾 Save Enhanced Image", button_style="success")
+metrics_output = widgets.Output(layout={'border': '1px solid black'})
+
+# --------------------------
+# Update function for interactive output
+# --------------------------
+def update_psnr_focused(gamma, clahe_clip, clahe_grid_unused, sharp_amount, sharp_radius, denoise_h, min_ssim, auto_blend):
+    global last_enhanced
+    # 1) produce enhanced raw image (conservative params)
+    enhanced_raw = run_pipeline_psnr(img,
+                                    clahe_clip=float(clahe_clip),
+                                    gamma=float(gamma),
+                                    sharp_amt=float(sharp_amount),
+                                    sharp_rad=float(sharp_radius),
+                                    denoise_h=int(denoise_h))
+    # 2) find best blend alpha subject to min_ssim, if enabled
+    if bool(auto_blend):
+        blended_img, chosen_alpha, metrics = blend_max_psnr(img, enhanced_raw, min_ssim=float(min_ssim), alphas=np.linspace(0.0,1.0,21))
+    else:
+        chosen_alpha = 1.0
+        blended_img = enhanced_raw
+        mm = compute_metrics(img, blended_img)
+        metrics = {"PSNR": mm["PSNR"], "SSIM": mm["SSIM"]}
+
+    last_enhanced = blended_img
+
+    # Print / display metrics in the metrics_output box
+    with metrics_output:
+        metrics_output.clear_output(wait=True)
+        print(f"Chosen alpha: {chosen_alpha:.2f}")
+        print(f"📊 PSNR: {metrics['PSNR']:.2f} dB")
+        print(f"📊 SSIM: {metrics['SSIM']:.4f}")
+        ent_o = shannon_entropy(cv2.cvtColor(img, cv2.COLOR_RGB2GRAY))
+        ent_e = shannon_entropy(cv2.cvtColor(blended_img, cv2.COLOR_RGB2GRAY))
+        print(f"📊 Entropy: {ent_o:.2f} -> {ent_e:.2f}")
+
+    # Show original vs blended enhanced
+    plt.figure(figsize=(10,5))
+    plt.subplot(1,2,1)
+    plt.imshow(img)
+    plt.title("Original")
+    plt.axis("off")
+
+    plt.subplot(1,2,2)
+    plt.imshow(blended_img)
+    plt.title(f"Enhanced (alpha={chosen_alpha:.2f})\nPSNR={metrics['PSNR']:.2f} dB | SSIM={metrics['SSIM']:.4f}")
+    plt.axis("off")
+    plt.show()
+
+# --------------------------
+# Save callback
+# --------------------------
+def save_image_callback(b):
+    global last_enhanced
+    if last_enhanced is None:
+        print("⚠️ No enhanced image to save. Move sliders / run auto-blend first.")
+        return
+    outpath = "renal_enhanced_psnr.png"
+    Image.fromarray(last_enhanced).save(outpath)
+    files.download(outpath)
+    print("✅ Saved and downloaded:", outpath)
+
+save_button.on_click(save_image_callback)
+
+# --------------------------
+# Build UI layout
+# --------------------------
+ui = widgets.VBox([
+    widgets.HBox([gamma_slider, clahe_clip_slider, clahe_grid_slider]),
+    widgets.HBox([sharp_amount_slider, sharp_radius_slider, denoise_h_slider]),
+    widgets.HBox([min_ssim_slider, auto_blend_checkbox, save_button]),
+    metrics_output
+])
+
+out = widgets.interactive_output(update_psnr_focused, {
+    "gamma": gamma_slider,
+    "clahe_clip": clahe_clip_slider,
+    "clahe_grid_unused": clahe_grid_slider,
+    "sharp_amount": sharp_amount_slider,
+    "sharp_radius": sharp_radius_slider,
+    "denoise_h": denoise_h_slider,
+    "min_ssim": min_ssim_slider,
+    "auto_blend": auto_blend_checkbox
+})
+
+display(ui, out)
+
+# Optionally run one initial update to give a starting result
+update_psnr_focused(gamma_slider.value, clahe_clip_slider.value, clahe_grid_slider.value,
+                    sharp_amount_slider.value, sharp_radius_slider.value,
+                    denoise_h_slider.value, min_ssim_slider.value, auto_blend_checkbox.value)
